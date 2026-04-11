@@ -29,6 +29,7 @@ steps:
       - '--allow-unauthenticated'
       - '--service-account=${_SERVICE_ACCOUNT}'
       - '--set-env-vars=GOOGLE_CLOUD_PROJECT=$PROJECT_ID,ENVIRONMENT=production,FIRESTORE_DATABASE=(default),GOOGLE_GENAI_USE_VERTEXAI=1,GOOGLE_CLOUD_LOCATION=${_REGION}'
+      - '--remove-secrets=GOOGLE_API_KEY,GOOGLE_CLIENT_ID,GOOGLE_CLIENT_SECRET'
       - '--memory=1Gi'
       - '--cpu=1'
       - '--min-instances=0'
