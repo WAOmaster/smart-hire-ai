@@ -9,13 +9,30 @@ from config.settings import settings
 
 
 class FirestoreDB:
-    """Firestore client wrapper for all database operations."""
+    """Firestore client wrapper for all database operations.
+
+    Uses lazy initialization so the app can start without GCP credentials
+    (e.g., for local development or frontend-only testing).
+    """
 
     def __init__(self):
-        self.db = firestore.Client(
-            project=settings.GOOGLE_CLOUD_PROJECT,
-            database=settings.FIRESTORE_DATABASE,
-        )
+        self._db = None
+
+    @property
+    def db(self):
+        if self._db is None:
+            try:
+                self._db = firestore.Client(
+                    project=settings.GOOGLE_CLOUD_PROJECT,
+                    database=settings.FIRESTORE_DATABASE,
+                )
+            except Exception as e:
+                raise RuntimeError(
+                    f"Failed to connect to Firestore: {e}. "
+                    "Ensure GOOGLE_APPLICATION_CREDENTIALS or "
+                    "GOOGLE_CLOUD_PROJECT is set correctly."
+                ) from e
+        return self._db
 
     # ── Jobs ──────────────────────────────────────────────────
 

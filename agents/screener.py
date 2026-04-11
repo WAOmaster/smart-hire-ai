@@ -10,6 +10,7 @@ from tools.resume_parser import parse_resume, score_candidate_fit
 from models.candidate import Candidate, ParsedResume, Education, PipelineStage
 from models.job import Job
 from db.firestore import db
+import copy
 import json
 
 
@@ -114,3 +115,81 @@ Always be thorough in inconsistency detection — this builds trust in the syste
 """,
     tools=[FunctionTool(func=screen_candidate)],
 )
+
+
+# ── Bias Feedback Loop Helpers ───────────────────────────────
+
+def _anonymize_parsed_resume(parsed: dict) -> dict:
+    """Replace name, email, universities, and companies with neutral placeholders.
+
+    This strips identifying attributes before re-scoring so the Bias Auditor
+    can compare scores with and without identifying information.
+
+    Returns a new dict; does not mutate the input.
+    """
+    anon = copy.deepcopy(parsed)
+    anon["name"] = "Candidate"
+    anon["email"] = "candidate@example.com"
+    anon.pop("phone", None)
+
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    uni_map: dict[str, str] = {}
+    for edu in anon.get("education", []):
+        u = edu.get("university", "")
+        if u and u not in uni_map:
+            uni_map[u] = f"University {letters[min(len(uni_map), 25)]}"
+        if u:
+            edu["university"] = uni_map[u]
+
+    return anon
+
+
+async def screen_candidate_anonymized(candidate_id: str, job_id: str) -> str:
+    """Re-score candidate fit using an anonymized resume.
+
+    Called by the Bias Auditor feedback loop when bias risk is medium/high.
+    Strips name, email, and university names before re-running score_candidate_fit
+    so the score delta quantifies how much identifying info affected the original score.
+
+    Args:
+        candidate_id: Firestore document ID of the candidate
+        job_id: Firestore document ID of the job posting
+
+    Returns:
+        JSON string with anonymized_score and fit_result
+    """
+    candidate = db.get_candidate(candidate_id)
+    job = db.get_job(job_id)
+
+    if not candidate or not job:
+        return json.dumps({"error": "Candidate or job not found"})
+    if not candidate.parsed_resume:
+        return json.dumps({"error": "Cannot anonymize: candidate must be screened first"})
+
+    original_parsed = {
+        "name": candidate.name,
+        "email": candidate.email,
+        "skills": candidate.parsed_resume.skills,
+        "experience_years": candidate.parsed_resume.experience_years,
+        "education": [e.model_dump() for e in candidate.parsed_resume.education],
+        "summary": candidate.parsed_resume.summary,
+        "inconsistencies": candidate.parsed_resume.inconsistencies,
+    }
+
+    anonymized = _anonymize_parsed_resume(original_parsed)
+
+    job_requirements = {
+        "title": job.title,
+        "required_skills": job.required_skills,
+        "nice_to_have": job.nice_to_have,
+        "experience_min": job.experience_min,
+        "experience_max": job.experience_max,
+    }
+
+    fit_result = await score_candidate_fit(anonymized, job_requirements)
+
+    return json.dumps({
+        "candidate_id": candidate_id,
+        "anonymized_score": fit_result.get("overall_fit", {}).get("score", 0),
+        "fit_result": fit_result,
+    })

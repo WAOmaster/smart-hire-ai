@@ -16,10 +16,10 @@ from config.settings import settings
 from db.firestore import db
 from models.candidate import Candidate, PipelineStage
 from models.job import Job, AssessmentType
-from agents.coordinator import run_full_pipeline, run_batch_pipeline
+from agents.coordinator import run_full_pipeline, run_batch_pipeline, resume_pipeline, run_pipeline_phase_a
 from agents.screener import screen_candidate
 from agents.assessor import create_skill_assessment, evaluate_candidate_response
-from agents.bias_auditor import audit_candidate_decision, audit_full_pipeline
+from agents.bias_auditor import audit_candidate_decision, audit_full_pipeline, approve_bias_review
 
 
 # ── App Setup ─────────────────────────────────────────────────
@@ -63,6 +63,11 @@ class UploadCandidateRequest(BaseModel):
 class SubmitAssessmentRequest(BaseModel):
     candidate_id: str
     response_text: str
+
+
+class BiasReviewDecisionRequest(BaseModel):
+    decision: str   # "approve" | "reject"
+    notes: str = ""
 
 
 # ── Health Check ──────────────────────────────────────────────
@@ -234,11 +239,37 @@ async def run_assessor(candidate_id: str):
 
 @app.post("/api/agents/assess/{candidate_id}/submit")
 async def submit_assessment(candidate_id: str, req: SubmitAssessmentRequest):
-    """Submit and evaluate a candidate's assessment response."""
-    result = json.loads(await evaluate_candidate_response(
-        req.candidate_id, req.response_text
-    ))
-    return result
+    """Submit assessment response and auto-resume Phase B pipeline.
+
+    Evaluates the candidate's response, then immediately continues through
+    bias audit → schedule → communicate (unless rejected at evaluation).
+    """
+    candidate = db.get_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    eval_result = json.loads(
+        await evaluate_candidate_response(candidate_id, req.response_text)
+    )
+
+    # If rejected at evaluation, send rejection email and stop
+    if eval_result.get("recommendation") == "reject":
+        from agents.communicator import send_candidate_email
+        await send_candidate_email(
+            candidate_id, "rejection",
+            json.dumps({
+                "reason": eval_result.get("evaluation", {}).get("detailed_feedback", "")
+            })
+        )
+        return {**eval_result, "pipeline_resumed": False, "reason": "rejected_at_assessment"}
+
+    # Resume pipeline — bias audit → schedule → communicate
+    phase_b_result = json.loads(await resume_pipeline(candidate_id))
+    return {
+        "evaluation": eval_result,
+        "pipeline_resumed": True,
+        "phase_b_result": phase_b_result,
+    }
 
 
 @app.post("/api/agents/bias-audit/{candidate_id}")
@@ -256,6 +287,78 @@ async def run_pipeline_bias_audit(job_id: str):
     """Run systemic bias audit across all candidates for a job."""
     result = json.loads(await audit_full_pipeline(job_id))
     return result
+
+
+# ── Human-in-Loop Endpoints ───────────────────────────────────
+
+@app.post("/api/candidates/{candidate_id}/bias-review")
+async def process_bias_review(candidate_id: str, req: BiasReviewDecisionRequest):
+    """Process an HR reviewer's decision on a bias-flagged candidate.
+
+    Body: {"decision": "approve" | "reject", "notes": "optional reviewer notes"}
+
+    - "approve": clears the bias flag, sets stage to ASSESSED, then auto-resumes
+      the pipeline through scheduling and email notification.
+    - "reject": marks the candidate rejected and sends a rejection email.
+    """
+    candidate = db.get_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    if candidate.pipeline_stage != PipelineStage.BIAS_REVIEW:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Candidate is not awaiting bias review (stage: {candidate.pipeline_stage.value})",
+        )
+
+    if req.decision not in ("approve", "reject"):
+        raise HTTPException(status_code=422, detail="decision must be 'approve' or 'reject'")
+
+    review_result = json.loads(
+        await approve_bias_review(candidate_id, req.decision, req.notes)
+    )
+
+    if req.decision == "approve":
+        phase_b_result = json.loads(await resume_pipeline(candidate_id))
+        return {
+            "bias_review": review_result,
+            "pipeline_resumed": True,
+            "phase_b_result": phase_b_result,
+        }
+
+    return {"bias_review": review_result, "pipeline_resumed": False}
+
+
+@app.get("/api/candidates/{candidate_id}/bias-delta")
+async def get_bias_score_delta(candidate_id: str):
+    """Return the score delta from the anonymized re-evaluation (bias feedback loop).
+
+    Returns bias_feedback_loop_triggered: false if the candidate was never
+    subjected to the feedback loop (i.e., no medium/high bias was detected).
+    """
+    candidate = db.get_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    delta_entries = [
+        a.model_dump()
+        for a in candidate.audit_trail
+        if a.action in ("bias_confirmed", "bias_possible_low_confidence")
+    ]
+
+    if not delta_entries:
+        return {"candidate_id": candidate_id, "bias_feedback_loop_triggered": False}
+
+    latest = delta_entries[-1]
+    return {
+        "candidate_id": candidate_id,
+        "bias_feedback_loop_triggered": True,
+        "outcome": latest["action"],           # "bias_confirmed" or "bias_possible_low_confidence"
+        "score_delta": latest["score"],        # anonymized_score - original_score
+        "reasoning": latest["reasoning"],
+        "timestamp": latest["timestamp"],
+        "all_delta_entries": delta_entries,
+    }
 
 
 # ── Dashboard Endpoint ────────────────────────────────────────
@@ -292,6 +395,87 @@ async def get_dashboard(job_id: str):
         "job": job.model_dump(),
         "stats": stats,
         "leaderboard": leaderboard,
+    }
+
+
+# ── OAuth Endpoints (for Calendar + Gmail integration) ────────
+
+@app.get("/auth/login")
+async def auth_login():
+    """Redirect user to Google OAuth consent screen.
+
+    Required for Calendar (scheduling) and Gmail (email) integrations.
+    """
+    from google_auth_oauthlib.flow import Flow
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": settings.GOOGLE_CLIENT_ID,
+                "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                "redirect_uris": [settings.GOOGLE_REDIRECT_URI],
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        },
+        scopes=[
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/gmail.send",
+        ],
+    )
+    flow.redirect_uri = settings.GOOGLE_REDIRECT_URI
+    auth_url, _ = flow.authorization_url(prompt="consent", access_type="offline")
+    return {"auth_url": auth_url}
+
+
+@app.get("/auth/callback")
+async def auth_callback(code: str):
+    """Handle OAuth callback and store credentials for Calendar/Gmail agents."""
+    from google_auth_oauthlib.flow import Flow
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": settings.GOOGLE_CLIENT_ID,
+                "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                "redirect_uris": [settings.GOOGLE_REDIRECT_URI],
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        },
+        scopes=[
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/gmail.send",
+        ],
+    )
+    flow.redirect_uri = settings.GOOGLE_REDIRECT_URI
+    flow.fetch_token(code=code)
+    credentials = flow.credentials
+
+    # Push credentials to Scheduler and Communicator agents
+    from agents.scheduler import set_oauth_credentials as set_scheduler_creds
+    from agents.communicator import set_oauth_credentials as set_communicator_creds
+    set_scheduler_creds(credentials)
+    set_communicator_creds(credentials)
+
+    return {
+        "status": "authenticated",
+        "message": "Calendar and Gmail integrations are now active.",
+        "scopes": list(credentials.scopes) if credentials.scopes else [],
+    }
+
+
+@app.get("/auth/status")
+async def auth_status():
+    """Check if OAuth credentials are configured."""
+    from agents.scheduler import _oauth_credentials
+    return {
+        "authenticated": _oauth_credentials is not None,
+        "message": (
+            "OAuth active — Calendar and Gmail ready"
+            if _oauth_credentials
+            else "Not authenticated. Visit /auth/login to connect Google Calendar & Gmail."
+        ),
     }
 
 

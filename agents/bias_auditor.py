@@ -70,18 +70,56 @@ async def audit_candidate_decision(candidate_id: str, job_id: str) -> str:
         bias_flags=bias_flags,
     )
 
-    # If serious bias detected, hold the candidate for human review
+    # If serious bias detected: run feedback loop then hold for human review
+    DELTA_THRESHOLD = 10.0
+
     if audit_result.get("risk_level") in ("high", "medium"):
-        candidate.pipeline_stage = PipelineStage.BIAS_REVIEW  # keep in review
+        # ── Bias Feedback Loop ────────────────────────────────────
+        # Re-score with anonymized resume to quantify bias impact
+        from agents.screener import screen_candidate_anonymized  # lazy import avoids circular dep
+        anon_result = json.loads(await screen_candidate_anonymized(candidate_id, job_id))
+        anonymized_score = anon_result.get("anonymized_score", 0)
+        original_score = candidate.scores.screening or 0
+        score_delta = anonymized_score - original_score  # positive = anon scored higher
+
+        if abs(score_delta) > DELTA_THRESHOLD:
+            bias_outcome = "bias_confirmed"
+            # Replace original score with the fairer anonymized score
+            candidate.scores.screening = anonymized_score
+            if candidate.scores.assessment is not None:
+                candidate.scores.overall = round(
+                    anonymized_score * 0.4 + candidate.scores.assessment * 0.6, 1
+                )
+        else:
+            bias_outcome = "bias_possible_low_confidence"
+            # Delta is small — keep original score, flag as low confidence
+
+        candidate.add_audit(
+            agent="bias_auditor",
+            action=bias_outcome,
+            reasoning=(
+                f"Anonymized re-score: {anonymized_score:.1f} vs original: {original_score:.1f} "
+                f"(delta: {score_delta:+.1f}). Threshold: {DELTA_THRESHOLD}. "
+                f"{'Score replaced with anonymized value.' if bias_outcome == 'bias_confirmed' else 'Original score retained.'}"
+            ),
+            score=score_delta,  # delta stored in AuditEntry.score for transparency report
+            bias_flags=bias_flags,
+        )
+
+        candidate.pipeline_stage = PipelineStage.BIAS_REVIEW
         candidate.add_audit(
             agent="bias_auditor",
             action="flagged_for_review",
-            reasoning=f"Bias risk level: {audit_result['risk_level']}. "
-                      f"Flags: {', '.join(bias_flags)}. Holding for human review.",
+            reasoning=(
+                f"Bias risk: {audit_result['risk_level']}. "
+                f"Flags: {', '.join(bias_flags)}. "
+                f"Re-eval outcome: {bias_outcome}. "
+                f"Score delta: {score_delta:+.1f}. Held for human review."
+            ),
             bias_flags=bias_flags,
         )
     else:
-        # Restore to previous advancing stage
+        # No significant bias — restore to previous advancing stage
         if candidate.scores.assessment is not None:
             candidate.pipeline_stage = PipelineStage.ASSESSED
         else:
@@ -152,6 +190,66 @@ async def audit_full_pipeline(job_id: str) -> str:
     })
 
 
+async def approve_bias_review(candidate_id: str, decision: str, notes: str = "") -> str:
+    """Process an HR reviewer's decision on a bias-flagged candidate.
+
+    Args:
+        candidate_id: Firestore document ID of the candidate
+        decision: "approve" to clear the flag and resume pipeline,
+                  "reject" to reject with a notification email
+        notes: Optional reviewer notes recorded in audit trail
+
+    Returns:
+        JSON string with outcome and new pipeline_stage
+    """
+    candidate = db.get_candidate(candidate_id)
+    if not candidate:
+        return json.dumps({"error": "Candidate not found"})
+
+    if candidate.pipeline_stage != PipelineStage.BIAS_REVIEW:
+        return json.dumps({
+            "error": f"Candidate is not in BIAS_REVIEW stage (current: {candidate.pipeline_stage.value})"
+        })
+
+    if decision == "approve":
+        # Move to ASSESSED so resume_pipeline() in coordinator triggers Phase B
+        candidate.pipeline_stage = PipelineStage.ASSESSED
+        candidate.add_audit(
+            agent="bias_auditor",
+            action="bias_review_approved",
+            reasoning=f"Human reviewer approved candidate despite bias flags. Notes: {notes}",
+        )
+        db.update_candidate(candidate)
+        return json.dumps({
+            "candidate_id": candidate_id,
+            "outcome": "approved",
+            "pipeline_stage": candidate.pipeline_stage.value,
+            "next_action": "pipeline_will_resume_to_scheduling",
+        })
+
+    elif decision == "reject":
+        candidate.pipeline_stage = PipelineStage.REJECTED
+        candidate.add_audit(
+            agent="bias_auditor",
+            action="bias_review_rejected",
+            reasoning=f"Human reviewer rejected candidate after bias review. Notes: {notes}",
+        )
+        db.update_candidate(candidate)
+        from agents.communicator import send_candidate_email
+        await send_candidate_email(
+            candidate_id, "rejection",
+            json.dumps({"reason": notes or "Application reviewed and not proceeding."})
+        )
+        return json.dumps({
+            "candidate_id": candidate_id,
+            "outcome": "rejected",
+            "pipeline_stage": candidate.pipeline_stage.value,
+        })
+
+    else:
+        return json.dumps({"error": "decision must be 'approve' or 'reject'"})
+
+
 # Create the ADK agent
 bias_auditor_agent = Agent(
     name="bias_auditor_agent",
@@ -175,5 +273,6 @@ Key principles:
     tools=[
         FunctionTool(func=audit_candidate_decision),
         FunctionTool(func=audit_full_pipeline),
+        FunctionTool(func=approve_bias_review),
     ],
 )
